@@ -28,3 +28,7 @@ test/config/cache*
 
 # Log files
 *.log
+
+# Local Go caches
+.gocache/
+.gomodcache/

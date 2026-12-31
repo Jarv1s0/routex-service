@@ -37,7 +37,7 @@ go build -o routex-service .
 go build -o routex-run.exe ./cmd/runner
 ```
 
-项目模块声明为 `go 1.25.0`，实际构建环境需要满足 `go.mod` 中的版本和依赖要求。
+项目模块声明为 `go 1.26.0`，实际构建环境需要满足 `go.mod` 中的版本和依赖要求。
 
 ## 服务命令
 
@@ -150,8 +150,10 @@ routex-service --listen <addr> service run
 
 - `GET /core`
 - `GET /core/events`
+- `ANY /core/controller` / `/core/controller/*`
 - `GET /core/profile`
 - `POST /core/profile`
+- `PATCH /core/profile`
 - `POST /core/start`
 - `POST /core/stop`
 - `POST /core/restart`

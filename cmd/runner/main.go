@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
 )
 
@@ -93,11 +92,6 @@ func parseParamArgs(content string) ([]string, error) {
 	}
 
 	return args, nil
-}
-
-func UnicodeString(s string) *uint16 {
-	encoded := utf16.Encode([]rune(s + "\x00"))
-	return &encoded[0]
 }
 
 func showError(message string) {
