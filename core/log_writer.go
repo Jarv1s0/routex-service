@@ -20,14 +20,15 @@ type coreLogSettings struct {
 }
 
 type boundedLogWriter struct {
-	mutex     sync.Mutex
-	file      *os.File
-	path      string
-	saveLogs  bool
-	maxBytes  int64
-	access    fileAccess
-	closed    bool
-	lastError string
+	mutex       sync.Mutex
+	file        *os.File
+	path        string
+	saveLogs    bool
+	maxBytes    int64
+	currentSize int64
+	access      fileAccess
+	closed      bool
+	lastError   string
 }
 
 func newBoundedLogWriter(settings coreLogSettings) *boundedLogWriter {
@@ -80,15 +81,19 @@ func (w *boundedLogWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	if _, err := w.file.Write(p); err != nil {
+	n, err := w.file.Write(p)
+	if err != nil {
 		w.closeFileLocked()
 		w.reportErrorLocked(err)
 		return len(p), nil
 	}
+	w.currentSize += int64(n)
 
-	if err := w.enforceLimitLocked(); err != nil {
-		w.closeFileLocked()
-		w.reportErrorLocked(err)
+	if w.maxBytes > 0 && w.currentSize > w.maxBytes {
+		if err := w.enforceLimitLocked(); err != nil {
+			w.closeFileLocked()
+			w.reportErrorLocked(err)
+		}
 	}
 
 	return len(p), nil
@@ -118,7 +123,13 @@ func (w *boundedLogWriter) ensureOpenLocked() error {
 		_ = file.Close()
 		return err
 	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return fmt.Errorf("检查核心日志大小失败：%w", err)
+	}
 	w.file = file
+	w.currentSize = info.Size()
 	return w.enforceLimitLocked()
 }
 
@@ -126,12 +137,16 @@ func (w *boundedLogWriter) enforceLimitLocked() error {
 	if w.maxBytes <= 0 || w.file == nil {
 		return nil
 	}
+	if w.currentSize <= w.maxBytes {
+		return nil
+	}
 
 	info, err := w.file.Stat()
 	if err != nil {
 		return fmt.Errorf("检查核心日志大小失败：%w", err)
 	}
-	if info.Size() <= w.maxBytes {
+	w.currentSize = info.Size()
+	if w.currentSize <= w.maxBytes {
 		return nil
 	}
 
@@ -139,9 +154,11 @@ func (w *boundedLogWriter) enforceLimitLocked() error {
 
 	if err := w.file.Close(); err != nil {
 		w.file = nil
+		w.currentSize = 0
 		return fmt.Errorf("关闭核心日志文件失败：%w", err)
 	}
 	w.file = nil
+	w.currentSize = 0
 
 	content, err := readLogTail(w.path, info.Size(), targetBytes)
 	if err != nil {
@@ -200,17 +217,25 @@ func (w *boundedLogWriter) reopenLocked() error {
 		_ = file.Close()
 		return err
 	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return fmt.Errorf("检查核心日志大小失败：%w", err)
+	}
 	w.file = file
+	w.currentSize = info.Size()
 	return nil
 }
 
 func (w *boundedLogWriter) closeFileLocked() error {
 	if w.file == nil {
+		w.currentSize = 0
 		return nil
 	}
 
 	err := w.file.Close()
 	w.file = nil
+	w.currentSize = 0
 	return err
 }
 

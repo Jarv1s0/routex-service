@@ -1,9 +1,8 @@
 package log
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
+	"io"
 	stdlog "log"
 	"os"
 	"path/filepath"
@@ -11,70 +10,108 @@ import (
 	"sync"
 
 	"go.uber.org/zap"
-	"go.uber.org/zap/buffer"
 	"go.uber.org/zap/zapcore"
 )
 
+const defaultMaxLogFileBytes int64 = 10 * 1024 * 1024
+
 var (
-	logger         = newLogger(zapcore.AddSync(os.Stderr))
-	loggerMu       sync.RWMutex
-	sugar          = logger.Sugar()
-	jsonBufferPool = buffer.NewPool()
+	logger   = newLogger(zapcore.AddSync(os.Stderr))
+	loggerMu sync.RWMutex
+	sugar    = logger.Sugar()
 )
 
-type jsonPrettyEncoder struct {
-	zapcore.Encoder
-	pretty     bool
-	stackArray bool
+type rotatingLogFile struct {
+	mu           sync.Mutex
+	file         *os.File
+	currentPath  string
+	previousPath string
+	maxBytes     int64
+	size         int64
+	closed       bool
 }
 
-func (e *jsonPrettyEncoder) Clone() zapcore.Encoder {
-	return &jsonPrettyEncoder{
-		Encoder:    e.Encoder.Clone(),
-		pretty:     e.pretty,
-		stackArray: e.stackArray,
+func newRotatingLogFile(currentPath, previousPath string, maxBytes int64) (*rotatingLogFile, error) {
+	if err := rotateLogFiles(currentPath, previousPath); err != nil {
+		return nil, err
 	}
+
+	file, err := os.OpenFile(currentPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+
+	return &rotatingLogFile{
+		file:         file,
+		currentPath:  currentPath,
+		previousPath: previousPath,
+		maxBytes:     maxBytes,
+	}, nil
 }
 
-func (e *jsonPrettyEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
-	buf, err := e.Encoder.EncodeEntry(ent, fields)
-	if err != nil || (!e.pretty && !e.stackArray) {
-		return buf, err
+func (w *rotatingLogFile) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed || w.file == nil {
+		return 0, os.ErrClosed
 	}
 
-	var obj map[string]any
-	if err := json.Unmarshal(buf.Bytes(), &obj); err != nil {
-		return buf, nil
-	}
-
-	if e.stackArray {
-		if stack, ok := obj["stacktrace"].(string); ok && stack != "" {
-			obj["stacktrace"] = strings.Split(stack, "\n")
+	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
+		if err := w.rotateLocked(); err != nil {
+			return 0, err
 		}
 	}
 
-	out, err := marshalJSON(obj, e.pretty)
-	if err != nil {
-		return buf, nil
-	}
-
-	newBuf := jsonBufferPool.Get()
-	newBuf.AppendBytes(out)
-	buf.Free()
-	return newBuf, nil
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
 }
 
-func marshalJSON(value any, pretty bool) ([]byte, error) {
-	var data bytes.Buffer
-	encoder := json.NewEncoder(&data)
-	encoder.SetEscapeHTML(false)
-	if pretty {
-		encoder.SetIndent("", "  ")
+func (w *rotatingLogFile) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed || w.file == nil {
+		return nil
 	}
-	if err := encoder.Encode(value); err != nil {
-		return nil, err
+	return w.file.Sync()
+}
+
+func (w *rotatingLogFile) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return nil
 	}
-	return data.Bytes(), nil
+	w.closed = true
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
+func (w *rotatingLogFile) rotateLocked() error {
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
+
+	if err := rotateLogFiles(w.currentPath, w.previousPath); err != nil {
+		return err
+	}
+
+	file, err := os.OpenFile(w.currentPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+
+	w.file = file
+	w.size = 0
+	return nil
 }
 
 func currentLogPath() string {
@@ -85,10 +122,7 @@ func previousLogPath() string {
 	return filepath.Join(os.TempDir(), "routex-service.previous.log")
 }
 
-func rotateLogFiles() error {
-	currentPath := currentLogPath()
-	previousPath := previousLogPath()
-
+func rotateLogFiles(currentPath, previousPath string) error {
 	if err := os.Remove(previousPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -100,31 +134,24 @@ func rotateLogFiles() error {
 	return nil
 }
 
-func InitLogging() (*os.File, error) {
-	if err := rotateLogFiles(); err != nil {
-		return nil, err
-	}
-
-	logFile, err := os.OpenFile(currentLogPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+func InitLogging() (io.Closer, error) {
+	rotatingFile, err := newRotatingLogFile(currentLogPath(), previousLogPath(), defaultMaxLogFileBytes)
 	if err != nil {
 		return nil, err
 	}
-	os.Stdout = logFile
-	os.Stderr = logFile
 
-	setLogger(newLogger(zapcore.AddSync(logFile)))
+	os.Stdout = rotatingFile.file
+	os.Stderr = rotatingFile.file
+
+	setLogger(newLogger(rotatingFile))
 	redirectStdLog()
-	return logFile, nil
+	return rotatingFile, nil
 }
 
 func newLogger(ws zapcore.WriteSyncer) *zap.Logger {
 	encoderCfg := zap.NewProductionEncoderConfig()
 	encoderCfg.EncodeTime = zapcore.ISO8601TimeEncoder
-	encoder := &jsonPrettyEncoder{
-		Encoder:    zapcore.NewJSONEncoder(encoderCfg),
-		pretty:     true,
-		stackArray: true,
-	}
+	encoder := zapcore.NewJSONEncoder(encoderCfg)
 	return zap.New(zapcore.NewCore(encoder, ws, zapcore.InfoLevel), zap.AddCaller(), zap.AddCallerSkip(1))
 }
 
