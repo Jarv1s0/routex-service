@@ -50,6 +50,10 @@ func ServiceUnavailable(message string) error {
 	return NewError(http.StatusServiceUnavailable, message)
 }
 
+func RequestEntityTooLarge(message string) error {
+	return NewError(http.StatusRequestEntityTooLarge, message)
+}
+
 func DecodeRequest(r *http.Request, v any) error {
 	_, err := DecodeOptionalRequest(r, v)
 	return err
@@ -66,12 +70,6 @@ func DecodeOptionalRequest(r *http.Request, v any) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-func RequestLogger(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r)
-	})
 }
 
 func SendJSONWithStatus(w http.ResponseWriter, statusCode int, status string, message string) {

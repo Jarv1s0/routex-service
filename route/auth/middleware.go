@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	authVersionV2       = "2"
-	maxTimestampDriftV2 = 30 * time.Second
+	authVersionV2           = "2"
+	maxTimestampDriftV2     = 30 * time.Second
+	maxAuthRequestBodyBytes = 4 << 20
 )
 
 type nonceStore struct {
@@ -99,7 +101,7 @@ func AuthMiddleware(next http.Handler) http.Handler {
 			httphelper.SendError(w, httphelper.Unauthorized("仅支持 Auth V2"))
 			return
 		}
-		err := authenticateV2(r, km)
+		err := authenticateV2(w, r, km)
 		if err != nil {
 			httphelper.SendError(w, err)
 			return
@@ -113,7 +115,7 @@ func RequireAuth(next http.Handler) http.Handler {
 	return AuthMiddleware(next)
 }
 
-func authenticateV2(r *http.Request, km *KeyManager) error {
+func authenticateV2(w http.ResponseWriter, r *http.Request, km *KeyManager) error {
 	timestamp := r.Header.Get("X-Timestamp")
 	keyID := r.Header.Get("X-Key-Id")
 	nonce := r.Header.Get("X-Nonce")
@@ -137,7 +139,7 @@ func authenticateV2(r *http.Request, km *KeyManager) error {
 		return httphelper.Unauthorized("请求已过期或时间戳无效")
 	}
 
-	bodyHash, err := hashRequestBody(r)
+	bodyHash, err := hashRequestBody(w, r)
 	if err != nil {
 		return err
 	}
@@ -162,12 +164,19 @@ func authenticateV2(r *http.Request, km *KeyManager) error {
 	return nil
 }
 
-func hashRequestBody(r *http.Request) (string, error) {
+func hashRequestBody(w http.ResponseWriter, r *http.Request) (string, error) {
 	var body []byte
 
 	if r.Body != nil {
-		rawBody, err := io.ReadAll(r.Body)
+		origBody := r.Body
+		limitedBody := http.MaxBytesReader(w, origBody, maxAuthRequestBodyBytes)
+		rawBody, err := io.ReadAll(limitedBody)
+		_ = origBody.Close()
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				return "", httphelper.RequestEntityTooLarge("请求体过大")
+			}
 			return "", fmt.Errorf("读取请求体失败： %w", err)
 		}
 		body = rawBody

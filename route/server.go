@@ -21,7 +21,10 @@ import (
 	"routex-service/listen"
 )
 
-const serverShutdownTimeout = 3 * time.Second
+const (
+	serverShutdownTimeout   = 3 * time.Second
+	serverReadHeaderTimeout = 10 * time.Second
+)
 
 var (
 	unixServer *http.Server
@@ -163,7 +166,8 @@ func StartHTTP(addr string) error {
 	}
 	log.Printf("http 监听地址: %s", addr)
 	server := &http.Server{
-		Handler: router(),
+		Handler:           router(),
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 	}
 	return server.Serve(l)
 }
@@ -189,7 +193,8 @@ func StartUnix(addr string) error {
 	log.Printf("unix 监听地址: %s", l.Addr().String())
 
 	server := &http.Server{
-		Handler: router(),
+		Handler:           router(),
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 	}
 	pipectx.ConfigureServer(server)
 	serverMu.Lock()
@@ -211,7 +216,8 @@ func StartPipe(addr string) error {
 	log.Printf("pipe 监听地址: %s", l.Addr().String())
 
 	server := &http.Server{
-		Handler: router(),
+		Handler:           router(),
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 	}
 	pipectx.ConfigureServer(server)
 	serverMu.Lock()

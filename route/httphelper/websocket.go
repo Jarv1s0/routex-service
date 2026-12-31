@@ -5,11 +5,13 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 const (
@@ -161,4 +163,60 @@ func ReadWebSocketFrame(r io.Reader) (byte, []byte, error) {
 	}
 
 	return opcode, payload, nil
+}
+
+func ServeWebSocketEvents[T any](w http.ResponseWriter, r *http.Request, events <-chan T, unsubscribe func()) {
+	defer unsubscribe()
+
+	conn, rw, err := AcceptWebSocket(w, r)
+	if err != nil {
+		SendError(w, err)
+		return
+	}
+	defer conn.Close()
+
+	done := make(chan struct{})
+	var writeMu sync.Mutex
+	writeFrame := func(opcode byte, payload []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return WriteWebSocketFrame(conn, opcode, payload)
+	}
+
+	go func() {
+		defer close(done)
+		for {
+			opcode, payload, err := ReadWebSocketFrame(rw.Reader)
+			if err != nil {
+				return
+			}
+			switch opcode {
+			case WebSocketOpClose:
+				_ = writeFrame(WebSocketOpClose, nil)
+				return
+			case WebSocketOpPing:
+				_ = writeFrame(WebSocketOpPong, payload)
+			}
+		}
+	}()
+
+	for {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				return
+			}
+			payload, err := json.Marshal(event)
+			if err != nil {
+				return
+			}
+			if err := writeFrame(WebSocketOpText, payload); err != nil {
+				return
+			}
+		case <-done:
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
 }

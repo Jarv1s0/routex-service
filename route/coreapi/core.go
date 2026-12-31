@@ -5,6 +5,7 @@ import (
 	corepkg "routex-service/core"
 	"routex-service/route/auth"
 	"routex-service/route/httphelper"
+	"sync"
 	"sync/atomic"
 
 	"github.com/go-chi/chi/v5"
@@ -12,19 +13,21 @@ import (
 )
 
 var (
-	cm     *corepkg.CoreManager
-	isInit atomic.Bool
+	cmPtr    atomic.Pointer[corepkg.CoreManager]
+	initOnce sync.Once
 )
 
+func ensureCoreManager() *corepkg.CoreManager {
+	initOnce.Do(func() {
+		cmPtr.Store(corepkg.NewCoreManager(corepkg.WithTrafficMonitorPipeSDDL(trafficMonitorPipeSDDL())))
+	})
+	return cmPtr.Load()
+}
+
 func Router() http.Handler {
-	if !isInit.Load() {
-		cm = corepkg.NewCoreManager(corepkg.WithTrafficMonitorPipeSDDL(trafficMonitorPipeSDDL()))
-		isInit.Store(true)
-	}
+	ensureCoreManager()
 
 	r := chi.NewRouter()
-
-	r.Use(httphelper.RequestLogger)
 
 	r.Get("/", coreStatus)
 	r.Get("/events", coreEvents)
@@ -48,14 +51,16 @@ func trafficMonitorPipeSDDL() string {
 }
 
 func Stop() error {
-	if !isInit.Load() || cm == nil {
+	coreControllerTransports.reset()
+	cm := cmPtr.Load()
+	if cm == nil {
 		return nil
 	}
 	return cm.StopCore()
 }
 
 func coreStatus(w http.ResponseWriter, r *http.Request) {
-	status, err := cm.GetProcessInfo()
+	status, err := ensureCoreManager().GetProcessInfo()
 	if err != nil {
 		httphelper.SendError(w, err)
 		return
@@ -88,7 +93,7 @@ func coreSaveProfile(w http.ResponseWriter, r *http.Request) {
 		httphelper.SendError(w, httphelper.BadRequest(err.Error()))
 		return
 	}
-	cm.ApplyLaunchProfile(normalized, coreLaunchOptions(r)...)
+	ensureCoreManager().ApplyLaunchProfile(normalized, coreLaunchOptions(r)...)
 
 	httphelper.SendJSON(w, "success", "核心启动配置已更新")
 }
@@ -105,7 +110,7 @@ func corePatchProfile(w http.ResponseWriter, r *http.Request) {
 		httphelper.SendError(w, httphelper.BadRequest(err.Error()))
 		return
 	}
-	cm.ApplyLaunchProfile(profile, coreLaunchOptions(r)...)
+	ensureCoreManager().ApplyLaunchProfile(profile, coreLaunchOptions(r)...)
 
 	httphelper.SendJSON(w, "success", "核心启动配置已更新")
 }
@@ -123,7 +128,7 @@ func coreStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := cm.StartCoreWithProfile(profile, coreLaunchOptions(r)...); err != nil {
+	if err := ensureCoreManager().StartCoreWithProfile(profile, coreLaunchOptions(r)...); err != nil {
 		httphelper.SendError(w, err)
 		return
 	}
@@ -132,7 +137,8 @@ func coreStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func coreStop(w http.ResponseWriter, r *http.Request) {
-	if err := cm.StopCore(); err != nil {
+	coreControllerTransports.reset()
+	if err := ensureCoreManager().StopCore(); err != nil {
 		httphelper.SendError(w, err)
 		return
 	}
@@ -152,7 +158,8 @@ func coreRestart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := cm.RestartCoreWithProfile(profile, coreLaunchOptions(r)...); err != nil {
+	coreControllerTransports.reset()
+	if err := ensureCoreManager().RestartCoreWithProfile(profile, coreLaunchOptions(r)...); err != nil {
 		httphelper.SendError(w, err)
 		return
 	}
@@ -172,7 +179,7 @@ func decodeOptionalLaunchProfile(r *http.Request) (*corepkg.LaunchProfile, bool,
 }
 
 func sendCoreReady(w http.ResponseWriter, r *http.Request, message string) {
-	status, err := cm.GetProcessInfo()
+	status, err := ensureCoreManager().GetProcessInfo()
 	if err != nil {
 		httphelper.SendJSON(w, "success", message)
 		return
